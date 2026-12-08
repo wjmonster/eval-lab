@@ -8,41 +8,44 @@
 from __future__ import annotations
 
 import json
-import os
-import re
-import time
-import uuid
-from dataclasses import dataclass, asdict, field
-from typing import Any
+import os  #读环境变量
+import re #正则 扒代码围栏用
+import time #
+import uuid #生成随机id
+from dataclasses import dataclass, asdict, field # `dataclass` 自动生成构造函数；`asdict` 把对象变字典；`field` 见 73 行
+from typing import Any # 什么类型都可的占位
 
-import httpx
-import openai
-from dotenv import load_dotenv
-from openai import OpenAI
-from tenacity import (
-    retry,
-    retry_if_exception_type,
+import httpx # 用他的异常类 链接错误等
+import openai  #只用他的异常类
+from dotenv import load_dotenv  #读 `.env` 文件
+from openai import OpenAI    #真正发请求的客户端
+from tenacity import (     #`tenacity` 重试库
+    retry,    #装饰器本体
+    retry_if_exception_type,    #哪种错误才重试
     stop_after_attempt,
-    wait_exponential_jitter,
+    wait_exponential_jitter,  #指数退避
 )
 
-from .config import CALLS_LOG, PROVIDERS, estimate_cost_cny
+from .config import CALLS_LOG, PROVIDERS, estimate_cost_cny      #
 
-load_dotenv()
+load_dotenv()    #`.env` 里的 `KEY=值` 塞进环境变量，**必须在使用 `os.getenv` 之前**，所以放在文件顶层。
 
 # 一次进程 = 一个 run_id。之前写成每条记录各自生成，导致同一批的 10 条记录 run_id 全不一样，
 # 事后根本无法把"同一次运行"过滤出来（2026-11-24 D4 自检发现）。
 _RUN_ID = uuid.uuid4().hex[:8]
 
+
+#定义可重试清单
 RETRYABLE = (
-    httpx.TimeoutException,
-    httpx.TransportError,
-    openai.APIConnectionError,
-    openai.RateLimitError,
-    openai.InternalServerError,
+    httpx.TimeoutException,  #请求超时
+    httpx.TransportError,     #链接错误
+    openai.APIConnectionError,  #SDK层链接不上
+    openai.RateLimitError,      #限流错误
+    openai.InternalServerError,     #服务端错误
 )
 
 
+#读服务端要求的等待时间
 def retry_after_seconds(exc: BaseException) -> float | None:
     """服务端说了 Retry-After 就听它的——自己瞎猜的退避可能比它短，重试还是 429。"""
     resp = getattr(exc, "response", None)
@@ -57,6 +60,8 @@ def retry_after_seconds(exc: BaseException) -> float | None:
         return None
 
 
+#记录结构  CallRecord
+#`@dataclass` 装饰器 → 自动帮你生成构造函数，你能直接 `CallRecord(case_id="x", ...)` 而不用手写一堆赋值。
 @dataclass
 class CallRecord:
     case_id: str
@@ -214,8 +219,121 @@ def call_llm(
     _log(rec)
     return rec
 
+def call_chat(
+    provider: str,
+    messages: list[dict],
+    *,
+    tools: list[dict] | None = None,
+    case_id: str = "",
+    prompt_version: str = "v1",
+    temperature: float = 0.0,
+    max_tokens: int = 1024,
+    timeout_s: float = 60.0,
+    max_attempts: int = 4,
+    budget_s: float = 120.0,
+    model_override: str | None = None,
+) -> tuple[CallRecord, Any]:
+    """带工具的单轮对话。返回 (落库记录, SDK 原始 message)。
+
+    和 call_llm 的唯一区别：messages 由调用方给全，且支持 tools。
+    返回 message 让调用方自己判 message.tool_calls —— 循环逻辑留在 agent 层，
+    这样 llm.py 只负责管道，不掺业务。
+    """
+    if provider not in PROVIDERS:
+        raise ValueError(f"未知 provider: {provider}，可选 {list(PROVIDERS)}")
+
+    cfg = PROVIDERS[provider]
+    model = model_override or cfg["model"]
+    case_id = case_id or f"chat-{uuid.uuid4().hex[:6]}"
+    prompt_text = json.dumps(messages, ensure_ascii=False)[:4000]
+
+    if provider == "mock":
+        from types import SimpleNamespace
+
+        msg = SimpleNamespace(content="mock 回答：不调用任何工具。", tool_calls=None)
+        rec = CallRecord(
+            case_id=case_id, provider=provider, model=model,
+            prompt_version=prompt_version, temperature=temperature,
+            max_tokens=max_tokens, prompt=prompt_text, output=msg.content,
+            input_tokens=0, output_tokens=0, latency_ms=0, cost_cny=0.0,
+            attempts=1, finish_reason="stop",
+        )
+        _log(rec)
+        return rec, msg
+
+    api_key = os.getenv(cfg["key_env"], "")
+    if not api_key:
+        raise RuntimeError(f"{provider} 缺少环境变量 {cfg['key_env']}")
+
+    client = OpenAI(base_url=cfg["base_url"], api_key=api_key, timeout=timeout_s, max_retries=0)
+    t0 = time.time()
+    attempts = 0
+    waits: list[float] = []
+
+    def _wait2(retry_state) -> float:
+        base = wait_exponential_jitter(initial=1, max=20)(retry_state)
+        exc = retry_state.outcome.exception() if retry_state.outcome else None
+        ra = retry_after_seconds(exc) if exc else None
+        if ra is not None:
+            base = max(base, ra)
+        waits.append(round(base, 2))
+        return base
+
+    def _stop2(retry_state) -> bool:
+        if retry_state.attempt_number >= max_attempts:
+            return True
+        return (time.time() - t0) > budget_s
+
+    @retry(retry=retry_if_exception_type(RETRYABLE), stop=_stop2, wait=_wait2, reraise=True)
+    def _do() -> Any:
+        nonlocal attempts
+        attempts += 1
+        kwargs: dict[str, Any] = dict(
+            model=model, messages=messages,
+            temperature=temperature, max_tokens=max_tokens,
+        )
+        if tools:
+            kwargs["tools"] = tools
+        return client.chat.completions.create(**kwargs)
+
+    try:
+        resp = _do()
+        msg = resp.choices[0].message
+        calls = getattr(msg, "tool_calls", None) or []
+        out = msg.content or json.dumps(
+            [{"name": c.function.name, "args": c.function.arguments} for c in calls],
+            ensure_ascii=False,
+        )
+        rec = CallRecord(
+            case_id=case_id, provider=provider, model=model,
+            prompt_version=prompt_version, temperature=temperature,
+            max_tokens=max_tokens, prompt=prompt_text, output=out,
+            input_tokens=resp.usage.prompt_tokens, output_tokens=resp.usage.completion_tokens,
+            latency_ms=int((time.time() - t0) * 1000),
+            cost_cny=estimate_cost_cny(model, resp.usage.prompt_tokens, resp.usage.completion_tokens),
+            attempts=attempts, finish_reason=resp.choices[0].finish_reason or "",
+            retry_waits_s=waits,
+        )
+        _log(rec)
+        return rec, msg
+    except Exception as e:
+        rec = CallRecord(
+            case_id=case_id, provider=provider, model=model,
+            prompt_version=prompt_version, temperature=temperature,
+            max_tokens=max_tokens, prompt=prompt_text, output="",
+            input_tokens=0, output_tokens=0,
+            latency_ms=int((time.time() - t0) * 1000),
+            cost_cny=0.0, attempts=attempts, finish_reason="error",
+            error=f"{type(e).__name__}: {str(e)[:120]}",
+            retry_waits_s=waits,
+        )
+        _log(rec)
+        raise
+
 
 _FENCE = re.compile(r"```(?:json)?\s*(.*?)```", re.S)
+
+
 
 
 def parse_json_lenient(text: str) -> tuple[bool, Any]:
