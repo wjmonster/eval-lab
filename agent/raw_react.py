@@ -18,6 +18,8 @@ import ast
 import json
 import operator
 import uuid
+from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import TimeoutError as FutureTimeout
 
 from eval_lab.llm import call_chat
 
@@ -90,6 +92,32 @@ TOOLS = [
 ]
 
 DISPATCH = {"search_order": search_order, "calc": calc}
+ALLOWED = {"search_order", "calc"}   # 白名单：模型只能调这两个，别的名字一律拒
+TOOL_TIMEOUT_S = 5.0
+MAX_OBS_CHARS = 2000                 # 单条工具结果最多塞 2000 字进上下文
+
+_EXECUTOR = ThreadPoolExecutor(max_workers=4)
+
+
+def run_tool(name: str, args: dict, timeout_s: float = TOOL_TIMEOUT_S) -> dict:
+    """执行一次工具，三件事都必须在同一个出口处理：白名单、异常、超时。
+
+    注意：Python 线程杀不掉。future.result(timeout) 只是"我不再等了"，
+    后台线程还在跑。所以真正的超时要靠工具内部（HTTP client 的 timeout）；
+    这里这层是兜底，防止循环被一个卡死的工具拖住。
+    """
+    if name not in ALLOWED:
+        return {"ok": False, "error": f"工具 {name} 不在白名单（{sorted(ALLOWED)}）"}
+    fn = DISPATCH[name]
+    fut = _EXECUTOR.submit(fn, **args)
+    try:
+        return fut.result(timeout=timeout_s)
+    except FutureTimeout:
+        return {"ok": False, "error": f"工具 {name} 超时 {timeout_s}s", "timeout": True}
+    except TypeError as e:
+        return {"ok": False, "error": f"参数不匹配：{e}"}
+    except Exception as e:
+        return {"ok": False, "error": f"工具异常 {type(e).__name__}: {e}"}
 
 SYSTEM = (
     "你是一个订单助手。需要数据时必须调用工具，不要凭空编造金额。"
@@ -98,7 +126,9 @@ SYSTEM = (
 
 
 # ---------------- ③ 主循环 ----------------
-def run(question: str, provider: str = "zhipu", max_steps: int = 6) -> str:
+def run(question: str, provider: str = "zhipu", max_steps: int = 6,
+        tool_timeout_s: float = TOOL_TIMEOUT_S,
+        max_obs_chars: int = MAX_OBS_CHARS) -> str:
     run_id = uuid.uuid4().hex[:6]
     messages: list[dict] = [
         {"role": "system", "content": SYSTEM},
@@ -135,12 +165,15 @@ def run(question: str, provider: str = "zhipu", max_steps: int = 6) -> str:
             except json.JSONDecodeError:
                 result = {"ok": False, "error": "参数不是合法 JSON"}
             else:
-                fn = DISPATCH.get(name)
-                result = fn(**args) if fn else {"ok": False, "error": f"未知工具 {name}"}
+                result = run_tool(name, args, tool_timeout_s)
+            obs = json.dumps(result, ensure_ascii=False)
+            if len(obs) > max_obs_chars:
+                # 截断必须让模型看见，否则它会以为这就是全部内容
+                obs = obs[:max_obs_chars] + f"...（已截断，原长度 {len(obs)} 字）"
             messages.append({
                 "role": "tool",
                 "tool_call_id": c.id,          # 必须用它给的 id，自己编会 400
-                "content": json.dumps(result, ensure_ascii=False),
+                "content": obs,
             })
 
     return f"达到步数上限 {max_steps}，任务未完成（已停止，不猜测结果）"

@@ -85,3 +85,68 @@ def test_search_order_missing_returns_error():
     """查不到订单要明确报错，不能返回空字典装成功。"""
     r = rr.search_order("NOPE-999")
     assert r["ok"] is False and "不存在" in r["error"]
+
+
+# ---------------- D2 护栏 1：单步超时 ----------------
+def test_tool_timeout_returns_error_observation(monkeypatch):
+    """工具卡死 → 不能拖住循环：必须超时返回，且回填给模型的是一条错误观察。"""
+    import time
+
+    monkeypatch.setitem(rr.DISPATCH, "search_order",
+                        lambda order_id: time.sleep(2) or {"ok": True})
+
+    captured: list[list] = []
+
+    def fake_call_chat(provider, messages, **kw):
+        captured.append([dict(m) for m in messages])
+        used = sum(1 for m in messages if m["role"] == "tool")
+        if used == 0:
+            return _rec(), _msg("", [FakeToolCall("search_order", {"order_id": "A1001"})])
+        return _rec(), _msg("工具超时了，我查不到这笔订单")
+
+    monkeypatch.setattr(rr, "call_chat", fake_call_chat)
+
+    t0 = time.time()
+    out = rr.run("查订单 A1001", provider="mock", max_steps=3, tool_timeout_s=0.2)
+    elapsed = time.time() - t0
+
+    assert elapsed < 1.5, f"超时没生效，卡了 {elapsed:.2f}s"
+    tool_msgs = [m for m in captured[-1] if m["role"] == "tool"]
+    assert "超时" in tool_msgs[-1]["content"]
+    assert out == "工具超时了，我查不到这笔订单"
+
+
+def test_tool_not_in_whitelist():
+    """白名单外的工具名一律拒，并且错误信息要能看出是白名单问题。"""
+    r = rr.run_tool("delete_database", {})
+    assert r["ok"] is False and "白名单" in r["error"]
+
+
+def test_bad_args_do_not_crash():
+    """模型给的参数对不上（少参数 / 名字错）→ 返回错误观察，不抛异常。"""
+    r = rr.run_tool("search_order", {"wrong_key": "x"})
+    assert r["ok"] is False and "参数" in r["error"]
+
+
+# ---------------- D2 护栏 2：结果截断 ----------------
+def test_huge_observation_is_truncated(monkeypatch):
+    """工具返回 10 万字 → 进上下文前必须截断，且要明确告诉模型被截了。"""
+    monkeypatch.setitem(rr.DISPATCH, "search_order",
+                        lambda order_id: {"ok": True, "blob": "x" * 100_000})
+
+    captured: list[list] = []
+
+    def fake_call_chat(provider, messages, **kw):
+        captured.append([dict(m) for m in messages])
+        used = sum(1 for m in messages if m["role"] == "tool")
+        if used == 0:
+            return _rec(), _msg("", [FakeToolCall("search_order", {"order_id": "A1001"})])
+        return _rec(), _msg("收到")
+
+    monkeypatch.setattr(rr, "call_chat", fake_call_chat)
+    rr.run("查订单", provider="mock", max_steps=2, max_obs_chars=500)
+
+    tool_msg = [m for m in captured[-1] if m["role"] == "tool"][-1]
+    content = tool_msg["content"]
+    assert len(content) < 600, f"没截断，长度 {len(content)}"
+    assert "已截断" in content
